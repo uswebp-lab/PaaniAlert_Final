@@ -5,3 +5,4 @@ streamlit-js-eval
 google-genai
 pillow
 pandas
+psycopg[binary,pool]

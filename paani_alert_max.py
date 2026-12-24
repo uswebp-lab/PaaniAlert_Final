@@ -1,6 +1,7 @@
 """Paani Alert Max
-pip install streamlit folium streamlit-folium streamlit-js-eval google-genai pillow pandas
+pip install -r requirements.txt
 Env: GEMINI_API_KEY, ADMIN_PIN. Email (optional): SMTP_HOST, SMTP_USER, SMTP_PASS, DEPT_EMAIL
+DATABASE_URL (optional): Postgres link, e.g. from Neon. Without it, data stays in a local SQLite file.
 Run: streamlit run paani_alert_max.py
 """
 import hashlib, hmac, io, json, math, os, smtplib, sqlite3, urllib.parse, urllib.request
@@ -25,21 +26,57 @@ STATUSES = ["New", "Acknowledged", "In Progress", "Fixed"]
 COLORS = dict(zip(STATUSES, ["red", "purple", "orange", "green"]))
 
 
+# Everything except the photos, so lists do not download every image.
+FIELDS = "id,kind,note,lat,lon,urgency,reason,tip,dept,status,confirms,created,address,owner"
+
+
+@st.cache_resource(show_spinner=False)
+def pool(url):
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+    return ConnectionPool(url, min_size=0, max_size=5, timeout=20, open=True, check=ConnectionPool.check_connection,
+                          kwargs={"row_factory": dict_row, "prepare_threshold": None, "connect_timeout": 15})
+
+
 def run(sql, args=()):
+    url = os.getenv("DATABASE_URL")
+    if url:
+        with pool(url).connection() as con:
+            cur = con.execute(sql.replace("?", "%s"), args)
+            return cur.fetchall() if cur.description else []
     con = sqlite3.connect(DB)
     con.row_factory = sqlite3.Row
-    with con:
-        cur = con.execute(sql, args)
-        out = cur.lastrowid if sql.lstrip().upper().startswith("INSERT") else [dict(x) for x in cur.fetchall()]
-    con.close()
-    return out
+    try:
+        with con:
+            return [dict(x) for x in con.execute(sql, args).fetchall()]
+    finally:
+        con.close()
+
+
+def get_report(rid):
+    return run("SELECT * FROM reports WHERE id=?", (rid,))[0]
 
 
 def now():
     return datetime.now().isoformat(timespec="minutes")
 
 
+@st.cache_resource(show_spinner=False)
+def init_postgres(url):
+    run("""CREATE TABLE IF NOT EXISTS reports(id SERIAL PRIMARY KEY, kind TEXT, note TEXT, lat DOUBLE PRECISION,
+        lon DOUBLE PRECISION, photo BYTEA, after BYTEA, urgency TEXT, reason TEXT, tip TEXT, dept TEXT,
+        status TEXT DEFAULT 'New', confirms INTEGER DEFAULT 1, created TEXT, address TEXT, owner TEXT)""")
+    run("CREATE TABLE IF NOT EXISTS history(id SERIAL PRIMARY KEY, rid INTEGER, at TEXT, text TEXT)")
+    run("""CREATE TABLE IF NOT EXISTS tankers(id SERIAL PRIMARY KEY, name TEXT, area TEXT, size TEXT,
+        done INTEGER DEFAULT 0, owner TEXT)""")
+    run("CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt TEXT, hash TEXT, role TEXT)")
+    run("CREATE TABLE IF NOT EXISTS votes(rid INTEGER, name TEXT, UNIQUE(rid, name))")
+
+
 def init_db():
+    url = os.getenv("DATABASE_URL")
+    if url:
+        return init_postgres(url)
     run("""CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, kind TEXT, note TEXT, lat REAL,
         lon REAL, photo BLOB, after BLOB, urgency TEXT, reason TEXT, tip TEXT, dept TEXT,
         status TEXT DEFAULT 'New', confirms INTEGER DEFAULT 1, created TEXT, address TEXT)""")
@@ -132,7 +169,7 @@ def auth():
 
 
 def profile():
-    mine = run("SELECT * FROM reports WHERE owner=? ORDER BY id DESC", (me(),))
+    mine = run("SELECT status FROM reports WHERE owner=?", (me(),))
     fixed = sum(r["status"] == "Fixed" for r in mine)
     points = len(mine) * 10 + fixed * 20
     a, b, c = st.columns(3)
@@ -141,7 +178,8 @@ def profile():
     c.metric("Points", points)
     st.progress(min(points / 200, 1.0), text="Mohalla Hero badge (200 points)")
     st.subheader("Taaza updates")
-    for h in run("SELECT h.* FROM history h JOIN reports r ON r.id=h.rid WHERE r.owner=? ORDER BY h.at DESC LIMIT 15", (me(),)):
+    for h in run(f"""SELECT h.* FROM history h JOIN reports r ON r.id=h.rid WHERE r.owner=?
+                 ORDER BY h.at DESC, h.{row_order()} DESC LIMIT 15""", (me(),)):
         st.info(f"PA-{h['rid']:04d} | {h['at']} | {h['text']}")
     st.subheader("Leaderboard")
     top = run("SELECT owner, COUNT(*) AS n FROM reports GROUP BY owner ORDER BY n DESC LIMIT 5")
@@ -149,13 +187,19 @@ def profile():
         st.write(f"{i}. {t['owner']}: {t['n']} reports")
 
 
+def row_order():
+    """Column that keeps history entries from the same minute in order."""
+    return "id" if os.getenv("DATABASE_URL") else "rowid"
+
+
 def log(rid, text):
-    run("INSERT INTO history VALUES(?,?,?)", (rid, now(), text))
+    run("INSERT INTO history(rid,at,text) VALUES(?,?,?)", (rid, now(), text))
 
 
 def add_report(kind, note, lat, lon, photo, urgency, reason, tip, address=""):
     rid = run("""INSERT INTO reports(kind,note,lat,lon,photo,urgency,reason,tip,dept,created,address)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (kind, note, lat, lon, photo, urgency, reason, tip, DEPTS[kind], now(), address))
+        VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
+              (kind, note, lat, lon, photo, urgency, reason, tip, DEPTS[kind], now(), address))[0]["id"]
     log(rid, f"Report darj, {DEPTS[kind]} ko assign")
     return rid
 
@@ -237,7 +281,7 @@ def my_location(key):
 
 
 def home():
-    rows = run("SELECT * FROM reports")
+    rows = run(f"SELECT {FIELDS} FROM reports ORDER BY id")
     a, b, c = st.columns(3)
     a.metric("Khule masle", sum(r["status"] != "Fixed" for r in rows))
     b.metric("Fixed", sum(r["status"] == "Fixed" for r in rows))
@@ -272,7 +316,7 @@ def report():
         st.rerun()
     if not pin:
         return st.info("Map par jagah tap karein ya location on karein.")
-    near = [r for r in run("SELECT * FROM reports WHERE kind=? AND status!='Fixed'", (kind,))
+    near = [r for r in run(f"SELECT {FIELDS} FROM reports WHERE kind=? AND status!='Fixed' ORDER BY id", (kind,))
             if metres(*pin, r["lat"], r["lon"]) <= 100]
     if near:
         rid = near[0]["id"]
@@ -296,7 +340,7 @@ def report():
         st.balloons()
         st.success(f"Ticket PA-{rid:04d} | {urgency} | {DEPTS[kind]}. {tip}")
         try:
-            send_email(run("SELECT * FROM reports WHERE id=?", (rid,))[0])
+            send_email(get_report(rid))
             log(rid, "Department ko email bheji gayi")
             st.success("Complaint department email par bhej di gayi.")
         except Exception as e:
@@ -305,16 +349,18 @@ def report():
 
 
 def track():
-    rows = run("SELECT * FROM reports ORDER BY id DESC")
+    rows = run(f"SELECT {FIELDS} FROM reports ORDER BY id DESC")
     if not rows:
         return st.info("Abhi koi report nahi.")
-    rows.sort(key=lambda x: x["owner"] != me())  # own tickets first
+    name = me()
+    rows.sort(key=lambda x: x["owner"] != name)  # own tickets first
     r = st.selectbox("Ticket", rows, format_func=lambda x: f"PA-{x['id']:04d} {x['kind']} ({x['status']})"
-                     + (" - meri" if x["owner"] == me() else ""))
+                     + (" - meri" if x["owner"] == name else ""))
     if not can_view(r):
         st.text(f"Ticket PA-{r['id']:04d}\nMasla: {r['kind']} ({r['urgency']} urgency)\nStatus: {r['status']}\n"
                 f"Department: {r['dept']}\nTasdeeq: {r['confirms']}\nTime: {r['created']}")
         return st.info("Address, location aur photo sirf report karne wale aur department staff ko dikhte hain.")
+    r = get_report(r["id"])
     st.text(letter(r))
     if overdue(r):
         st.error("Deadline guzar chuki hai. Dobara bhejein.")
@@ -328,12 +374,12 @@ def track():
         run("UPDATE reports SET status='New', after=NULL, created=? WHERE id=?", (now(), r["id"]))
         log(r["id"], "Shehri ne dobara khola")
         st.rerun()
-    for h in run("SELECT * FROM history WHERE rid=? ORDER BY at", (r["id"],)):
+    for h in run(f"SELECT * FROM history WHERE rid=? ORDER BY at, {row_order()}", (r["id"],)):
         st.write(f"{h['at']}: {h['text']}")
 
 
 def live_map():
-    rows = run("SELECT * FROM reports")
+    rows = run(f"SELECT {FIELDS} FROM reports ORDER BY id")
     kinds = st.multiselect("Type", list(DEPTS), list(DEPTS))
     stats = st.multiselect("Status", STATUSES, STATUSES)
     m = folium.Map(location=KARACHI, zoom_start=11)
@@ -349,24 +395,30 @@ def live_map():
     st_folium(m, height=450, use_container_width=True, returned_objects=[], key="live")
 
 
+def add_tanker(name, area, size):
+    return run("INSERT INTO tankers(name,area,size,owner) VALUES(?,?,?,?) RETURNING id",
+               (name, area, size, me()))[0]["id"]
+
+
 def tanker():
     with st.form("t", clear_on_submit=True):
         name, area = st.text_input("Naam"), st.text_input("Area")
         size = st.selectbox("Gallons", ["1000", "2000", "3000"])
         if st.form_submit_button("Request") and name.strip() and area.strip():
-            st.success(f"Token {run('INSERT INTO tankers(name,area,size,owner) VALUES(?,?,?,?)', (name, area, size, me()))}")
+            st.success(f"Token {add_tanker(name, area, size)}")
     for i, t in enumerate(run("SELECT * FROM tankers WHERE done=0 ORDER BY id"), 1):
         st.write(f"{i}. Token {t['id']}, andazan {i * 45} minute (demo)" + (" ⬅ aap" if t["owner"] == me() else ""))
 
 
 def department():
     dept = st.selectbox("Department", sorted(set(DEPTS.values())))
-    rows = run("SELECT * FROM reports WHERE dept=?", (dept,))
+    rows = run(f"SELECT {FIELDS} FROM reports WHERE dept=? ORDER BY id", (dept,))
     queue = sorted((r for r in rows if r["status"] != "Fixed"),
                    key=lambda r: (not overdue(r), SLA[r["urgency"]], -r["confirms"]))
     if queue:
         r = st.selectbox("Priority queue", queue,
                          format_func=lambda x: f"PA-{x['id']:04d} {x['urgency']} {x['kind']}" + (" OVERDUE" if overdue(x) else ""))
+        r = get_report(r["id"])
         st.text(letter(r))
         if r["photo"]:
             st.image(r["photo"])
@@ -389,7 +441,7 @@ def department():
             except Exception as e:
                 st.error(f"Email nahi gayi, SMTP settings check karein: {e}")
     if rows:
-        df = pd.DataFrame([dict(r) for r in rows]).drop(columns=["photo", "after"])
+        df = pd.DataFrame(rows)
         st.bar_chart(df["status"].value_counts())
         st.download_button("CSV report", df.to_csv(index=False), "reports.csv")
     if st.button("Agla tanker deliver ho gaya"):
@@ -398,8 +450,13 @@ def department():
 
 
 st.set_page_config(page_title="Paani Alert", page_icon="💧", layout="wide")
-init_db()
 hero()
+try:
+    init_db()
+except Exception as e:
+    print("Database error:", type(e).__name__)
+    st.error("Database se rabta nahi ho saka. Thori der baad dobara koshish karein.")
+    st.stop()
 if "user" not in st.session_state:
     auth()
     st.stop()
