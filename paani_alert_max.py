@@ -82,6 +82,11 @@ def me():
     return st.session_state.user["name"]
 
 
+def can_view(r):
+    """Full report details are only for the person who filed it and for staff."""
+    return st.session_state.user["role"] == "staff" or r["owner"] == me()
+
+
 STYLE = """<style>
 .hero{padding:28px;border-radius:20px;color:#fff;margin-bottom:18px;position:relative;overflow:hidden;
  background:linear-gradient(120deg,#023e8a,#0096c7,#48cae4,#023e8a);background-size:300% 300%;animation:flow 9s ease infinite}
@@ -260,7 +265,7 @@ def report():
     pin = my_location("rep") or st.session_state.get("pin")
     m = folium.Map(location=pin or KARACHI, zoom_start=15 if pin else 11)
     if pin:
-        folium.Marker(pin).add_to(m)
+        folium.Marker(pin, icon=folium.Icon(color="blue")).add_to(m)
     click = st_folium(m, height=300, use_container_width=True, key="pick").get("last_clicked")
     if click and click != st.session_state.get("click"):
         st.session_state.click, st.session_state.pin = click, (click["lat"], click["lng"])
@@ -303,7 +308,13 @@ def track():
     rows = run("SELECT * FROM reports ORDER BY id DESC")
     if not rows:
         return st.info("Abhi koi report nahi.")
-    r = st.selectbox("Ticket", rows, format_func=lambda x: f"PA-{x['id']:04d} {x['kind']} ({x['status']})")
+    rows.sort(key=lambda x: x["owner"] != me())  # own tickets first
+    r = st.selectbox("Ticket", rows, format_func=lambda x: f"PA-{x['id']:04d} {x['kind']} ({x['status']})"
+                     + (" - meri" if x["owner"] == me() else ""))
+    if not can_view(r):
+        st.text(f"Ticket PA-{r['id']:04d}\nMasla: {r['kind']} ({r['urgency']} urgency)\nStatus: {r['status']}\n"
+                f"Department: {r['dept']}\nTasdeeq: {r['confirms']}\nTime: {r['created']}")
+        return st.info("Address, location aur photo sirf report karne wale aur department staff ko dikhte hain.")
     st.text(letter(r))
     if overdue(r):
         st.error("Deadline guzar chuki hai. Dobara bhejein.")
