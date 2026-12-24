@@ -5,7 +5,7 @@ DATABASE_URL (optional): Postgres link, e.g. from Neon. Without it, data stays i
 Run: streamlit run paani_alert_max.py
 """
 import hashlib, hmac, io, json, math, os, smtplib, sqlite3, urllib.parse, urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 import folium
@@ -57,8 +57,13 @@ def get_report(rid):
     return run("SELECT * FROM reports WHERE id=?", (rid,))[0]
 
 
+def karachi_time():
+    """Pakistan time (UTC+5, no daylight saving), whatever clock the server uses."""
+    return datetime.now(timezone(timedelta(hours=5))).replace(tzinfo=None)
+
+
 def now():
-    return datetime.now().isoformat(timespec="minutes")
+    return karachi_time().isoformat(timespec="minutes")
 
 
 @st.cache_resource(show_spinner=False)
@@ -205,7 +210,7 @@ def add_report(kind, note, lat, lon, photo, urgency, reason, tip, address=""):
 
 
 def overdue(r):
-    return r["status"] != "Fixed" and datetime.now() > datetime.fromisoformat(r["created"]) + timedelta(hours=SLA[r["urgency"]])
+    return r["status"] != "Fixed" and karachi_time() > datetime.fromisoformat(r["created"]) + timedelta(hours=SLA[r["urgency"]])
 
 
 def metres(a, b, c, d):
